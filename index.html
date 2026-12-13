@@ -5,31 +5,186 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Входящие заявки</title>
   <style>
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
-    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
-    button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; color: #1a1a1a; }
+    textarea, select, button { box-sizing: border-box; font: inherit; }
+    textarea, select { display: block; width: 100%; margin: .35rem 0 .8rem; padding: .5rem; }
+    button { padding: .4rem .8rem; }
+    button:disabled { opacity: .55; }
+    .hint { margin: 0 0 .8rem; color: #8a4b08; }
+    .panel { margin-top: 1.5rem; padding: 1rem; border: 1px solid #ddd; border-radius: 8px; }
+    .panel h2 { margin: 0 0 .5rem; font-size: 1.15rem; }
+    pre { white-space: pre-wrap; margin: 0; }
+    #loading { color: #555; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
-  <form>
+  <form id="triage-form">
     <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
-    <button type="submit">Разобрать заявку</button>
+    <textarea id="message" rows="5" placeholder="Вставьте текст обращения клиента"></textarea>
+    <p id="hint" class="hint">Введите текст заявки. Пробелы и пустые строки не отправляются.</p>
+    <button id="submit" type="submit" disabled>Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+
+  <p id="loading" hidden>Разбираем заявку…</p>
+
+  <section id="ready" class="panel" hidden>
+    <h2>Результат</h2>
+    <p>Тема: <strong id="topic"></strong></p>
+    <h3>Черновик ответа</h3>
+    <pre id="draft"></pre>
+  </section>
+
+  <section id="manual" class="panel" hidden>
+    <h2>Нужен ручной разбор</h2>
+    <p id="manual-reason"></p>
+    <form id="manual-form">
+      <label for="manual-topic">Тема</label>
+      <select id="manual-topic">
+        <option value="">Выберите тему</option>
+        <option value="delivery">Доставка</option>
+        <option value="pricing">Цена и стоимость</option>
+        <option value="other">Другое</option>
+      </select>
+      <label for="manual-draft">Текст ответа клиенту</label>
+      <textarea id="manual-draft" rows="4"></textarea>
+      <p id="manual-hint" class="hint" hidden>Выберите тему и напишите непустой текст ответа.</p>
+      <button type="submit">Сохранить ручной разбор</button>
+    </form>
+  </section>
+
+  <section id="saved" class="panel" hidden>
+    <h2>Заявка разобрана вручную</h2>
+    <p>Тема: <strong id="saved-topic"></strong></p>
+    <h3>Текст для клиента</h3>
+    <pre id="saved-draft"></pre>
+  </section>
+
   <script type="module">
-    const form = document.querySelector("form");
-    const result = document.querySelector("#result");
+    const TOPIC_LABELS = {
+      delivery: "Доставка",
+      pricing: "Цена и стоимость",
+      other: "Другое",
+    };
+
+    const form = document.querySelector("#triage-form");
+    const message = document.querySelector("#message");
+    const submit = document.querySelector("#submit");
+    const hint = document.querySelector("#hint");
+    const loading = document.querySelector("#loading");
+    const ready = document.querySelector("#ready");
+    const topicNode = document.querySelector("#topic");
+    const draftNode = document.querySelector("#draft");
+    const manual = document.querySelector("#manual");
+    const manualReason = document.querySelector("#manual-reason");
+    const manualForm = document.querySelector("#manual-form");
+    const manualTopic = document.querySelector("#manual-topic");
+    const manualDraft = document.querySelector("#manual-draft");
+    const manualHint = document.querySelector("#manual-hint");
+    const saved = document.querySelector("#saved");
+    const savedTopic = document.querySelector("#saved-topic");
+    const savedDraft = document.querySelector("#saved-draft");
+
+    let requestSeq = 0;
+    let currentController = null;
+
+    function syncSubmit() {
+      const empty = message.value.trim() === "";
+      submit.disabled = empty;
+      hint.hidden = !empty;
+      if (empty) hint.textContent = "Введите текст заявки. Пробелы и пустые строки не отправляются.";
+    }
+
+    function clearOutput() {
+      ready.hidden = true;
+      manual.hidden = true;
+      saved.hidden = true;
+      loading.hidden = true;
+      topicNode.textContent = "";
+      draftNode.textContent = "";
+      manualReason.textContent = "";
+      manualTopic.value = "";
+      manualDraft.value = "";
+      manualHint.hidden = true;
+      savedTopic.textContent = "";
+      savedDraft.textContent = "";
+    }
+
+    function showReady(data) {
+      topicNode.textContent = TOPIC_LABELS[data.topic] || data.topic;
+      draftNode.textContent = data.draft;
+      ready.hidden = false;
+    }
+
+    function showManual(reason) {
+      draftNode.textContent = "";
+      topicNode.textContent = "";
+      ready.hidden = true;
+      saved.hidden = true;
+      manualReason.textContent = reason;
+      manual.hidden = false;
+    }
+
+    message.addEventListener("input", syncSubmit);
+    syncSubmit();
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const text = message.value.trim();
+      if (!text) {
+        syncSubmit();
+        return;
+      }
+
+      currentController?.abort();
+      const controller = new AbortController();
+      currentController = controller;
+      const requestId = ++requestSeq;
+
+      clearOutput();
+      loading.hidden = false;
+
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: controller.signal,
+        });
+        const data = await reply.json();
+        if (requestId !== requestSeq) return;
+
+        loading.hidden = true;
+        if (reply.status === 400 || data.status === "invalid_input") {
+          hint.hidden = false;
+          hint.textContent = "Введите непустой текст заявки.";
+          return;
+        }
+        if (data.status === "ready") {
+          showReady(data);
+          return;
+        }
+        showManual("Авторазбор не удался: модель не ответила вовремя или вернула некорректный результат. Прошлый черновик очищен — выберите тему и напишите ответ сами.");
+      } catch (error) {
+        if (error.name === "AbortError") return;
+        if (requestId !== requestSeq) return;
+        loading.hidden = true;
+        showManual("Сервер не ответил. Прошлый черновик очищен — разберите заявку вручную.");
+      }
+    });
+
+    manualForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const topic = manualTopic.value;
+      const draft = manualDraft.value.trim();
+      if (!topic || !draft) {
+        manualHint.hidden = false;
+        return;
+      }
+      manualHint.hidden = true;
+      savedTopic.textContent = TOPIC_LABELS[topic];
+      savedDraft.textContent = draft;
+      saved.hidden = false;
     });
   </script>
 </body>
